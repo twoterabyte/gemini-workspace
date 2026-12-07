@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, openSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AgyBridge, STDIO_MCP_SESSION_ID } from "./agy-bridge.js";
 import { CodeModeManager } from "./code-mode.js";
@@ -23,17 +24,18 @@ const STDIO_USAGE = [
   `  --tool-hints=       ${TOOL_HINT_MODES.join(" | ")}`,
   "  -h, --help          Show this help.",
   "",
-  "Logs go to stderr. Set GEMINI_WORKSPACE_LOG_FILE to also append them to a file.",
+  "Logs go to stderr and ~/.gemini-workspace/stdio.log.",
+  "Set GEMINI_WORKSPACE_LOG_FILE to use a different file.",
 ].join("\n");
 
 /**
  * stdout carries the JSON-RPC stream in stdio mode, so a single stray log line
  * makes the client fail to parse. logger.ts emits info-level events through
  * console.log, so everything non-protocol is pushed to stderr here, and copied
- * to GEMINI_WORKSPACE_LOG_FILE when that path is set.
+ * to ~/.gemini-workspace/stdio.log unless GEMINI_WORKSPACE_LOG_FILE is set.
  */
 function redirectLogsToStderr(): { close(): void } {
-  const logFilePath = process.env.GEMINI_WORKSPACE_LOG_FILE?.trim();
+  const logFilePath = stdioLogPath();
   let logFd: number | undefined;
   if (logFilePath) {
     try {
@@ -76,6 +78,17 @@ function redirectLogsToStderr(): { close(): void } {
       logFd = undefined;
     },
   };
+}
+
+function stdioLogPath(): string | undefined {
+  const configured = process.env.GEMINI_WORKSPACE_LOG_FILE?.trim();
+  const path = configured || join(homedir(), ".gemini-workspace", "stdio.log");
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    return path;
+  } catch {
+    return undefined;
+  }
 }
 
 function formatLogArg(arg: unknown): string {
