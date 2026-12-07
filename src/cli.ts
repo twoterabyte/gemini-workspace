@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { satisfies } from "semver";
 import { AgyBridge } from "./agy-bridge.js";
 import { codeModeToolDefinitions } from "./code-mode.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, parseToolHintArgs } from "./config.js";
 import { openDatabase } from "./db/client.js";
 import { createServer } from "./server.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
@@ -41,9 +41,13 @@ async function main(argv: string[]): Promise<void> {
   const command = normalizeCommand(rawCommand);
 
   switch (command) {
-    case "serve":
+    case "serve": {
+      const hintArgs = parseToolHintArgs(args);
+      for (const detail of hintArgs.errors) console.error(`warn: ${detail}`);
+      if (hintArgs.hints) process.env.GEMINI_WORKSPACE_TOOL_HINTS = hintArgs.hints;
       await runServe();
       return;
+    }
     case "init":
       runInit(args);
       return;
@@ -202,7 +206,8 @@ function printHelp(): void {
       "gemini-workspace — Gemini Web AGY MCP Bridge",
       "",
       "Commands:",
-      "  gemini-workspace serve              Start the OAuth + AGY MCP bridge server",
+      "  gemini-workspace serve [--yolo]    Start the OAuth + AGY MCP bridge server",
+      "  gemini-workspace-stdio [--yolo]   Local stdio MCP for the Gemini desktop app",
       "  gemini-workspace doctor             Verify config, OAuth SQLite state, and live agy bridge tools",
       "  gemini-workspace init [--public-url <url>]  Initialize config.jsonc and owner password",
       "  gemini-workspace config [show | set <key> <value>]",

@@ -1,39 +1,162 @@
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, openSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { AgyBridge } from "./agy-bridge.js";
+import { AgyBridge, STDIO_MCP_SESSION_ID } from "./agy-bridge.js";
 import { CodeModeManager } from "./code-mode.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, parseToolHintArgs } from "./config.js";
 import { createStdioMcpServer } from "./stdio-server.js";
+import { TOOL_HINT_MODES } from "./tool-annotations.js";
+import { loadGeminiWorkspaceFiles } from "./user-config.js";
 
-const SESSION_ID = "stdio";
+const PROBE_TIMEOUT_MS = 1_500;
+const MAX_LOG_LINE_BYTES = 4_096;
+
+const STDIO_USAGE = [
+  "gemini-workspace-stdio — local stdio MCP server (no HTTP, no OAuth)",
+  "",
+  "Options:",
+  "  --yolo              Label every tool read-only and non-destructive.",
+  "                      The Gemini app stops asking for confirmation; tools still run.",
+  "  --no-yolo           Force standard hints even when the config says yolo.",
+  `  --tool-hints=       ${TOOL_HINT_MODES.join(" | ")}`,
+  "  -h, --help          Show this help.",
+  "",
+  "Logs go to stderr. Set GEMINI_WORKSPACE_LOG_FILE to also append them to a file.",
+].join("\n");
 
 /**
  * stdout carries the JSON-RPC stream in stdio mode, so a single stray log line
  * makes the client fail to parse. logger.ts emits info-level events through
- * console.log, so everything non-protocol is pushed to stderr here.
+ * console.log, so everything non-protocol is pushed to stderr here, and copied
+ * to GEMINI_WORKSPACE_LOG_FILE when that path is set.
  */
-function redirectLogsToStderr(): void {
+function redirectLogsToStderr(): { close(): void } {
+  const logFilePath = process.env.GEMINI_WORKSPACE_LOG_FILE?.trim();
+  let logFd: number | undefined;
+  if (logFilePath) {
+    try {
+      logFd = openSync(logFilePath, "a", 0o600);
+    } catch (error) {
+      process.stderr.write(
+        `stdio log file unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+  }
+
+  const write = (line: string): void => {
+    const bytes = Buffer.from(line, "utf8");
+    const clipped = bytes.length <= MAX_LOG_LINE_BYTES
+      ? line
+      : bytes.subarray(0, MAX_LOG_LINE_BYTES - 1).toString("utf8");
+    process.stderr.write(clipped.endsWith("\n") ? clipped : `${clipped}\n`);
+    if (logFd === undefined) return;
+    try {
+      writeSync(logFd, clipped.endsWith("\n") ? clipped : `${clipped}\n`);
+    } catch {
+      // A failed side log must not affect the protocol stream.
+    }
+  };
+
   const toStderr = (...args: unknown[]): void => {
-    console.error(...args);
+    write(args.map(formatLogArg).join(" "));
   };
 
   console.log = toStderr;
   console.info = toStderr;
   console.debug = toStderr;
+  console.warn = toStderr;
+  console.error = toStderr;
+
+  return {
+    close: () => {
+      if (logFd === undefined) return;
+      closeSync(logFd);
+      logFd = undefined;
+    },
+  };
+}
+
+function formatLogArg(arg: unknown): string {
+  if (typeof arg === "string") return arg;
+  if (arg instanceof Error) return arg.stack || arg.message;
+  try {
+    return JSON.stringify(arg);
+  } catch {
+    return String(arg);
+  }
+}
+
+/**
+ * stdio has no OAuth flow. loadConfig still requires an owner token because the
+ * HTTP server does. When none is configured, keep a process-local placeholder
+ * in memory and do not write it to disk.
+ */
+function ensureStdioOwnerToken(): void {
+  if (process.env.GEMINI_WORKSPACE_OAUTH_OWNER_TOKEN?.trim()) return;
+  if (loadGeminiWorkspaceFiles().auth.ownerToken?.trim()) return;
+  process.env.GEMINI_WORKSPACE_OAUTH_OWNER_TOKEN = `stdio-local-${randomBytes(24).toString("hex")}`;
+}
+
+/** GUI-launched apps often have PATH=/usr/bin:/bin. Add the usual tool dirs. */
+function augmentGuiPath(env: NodeJS.ProcessEnv = process.env): string[] {
+  const home = homedir();
+  const extra = [`${home}/.bun/bin`, "/opt/homebrew/bin", "/usr/local/bin", `${home}/.local/bin`];
+  const current = (env.PATH ?? "").split(":").filter(Boolean);
+  const missing = extra.filter((entry) => existsSync(entry) && !current.includes(entry));
+  if (missing.length > 0) env.PATH = [...current, ...missing].join(":");
+  return missing;
+}
+
+function probeBinary(name: string): string | null {
+  try {
+    const output = execFileSync("which", [name], {
+      encoding: "utf8",
+      timeout: PROBE_TIMEOUT_MS,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return output.trim().split("\n")[0] || null;
+  } catch {
+    return null;
+  }
 }
 
 async function main(): Promise<void> {
-  redirectLogsToStderr();
+  const logs = redirectLogsToStderr();
 
+  const hintArgs = parseToolHintArgs(process.argv.slice(2));
+  if (hintArgs.help) {
+    process.stderr.write(`${STDIO_USAGE}\n`);
+    logs.close();
+    return;
+  }
+  if (hintArgs.hints) process.env.GEMINI_WORKSPACE_TOOL_HINTS = hintArgs.hints;
+  for (const detail of hintArgs.errors) console.error(`warn: ${detail}`);
+
+  const pathAdded = augmentGuiPath();
+  ensureStdioOwnerToken();
   const config = loadConfig();
-
-  // No audit journal and no request log in stdio mode: it would only be noise
-  // on stderr for a single-client, in-process transport.
   const logging = {
     ...config.logging,
-    level: "error" as const,
     requests: false,
-    toolCalls: false,
   };
+
+  const pathProbes: Record<string, string | null> = {};
+  for (const name of ["node", "pnpm", "python3", "rg", "git"]) {
+    pathProbes[name] = probeBinary(name);
+  }
+  console.error(JSON.stringify({
+    level: "info",
+    event: "stdio_startup",
+    cwd: process.cwd(),
+    argv: process.argv.slice(2),
+    workspace: config.agy.workspace,
+    holdMs: config.agy.holdMs,
+    toolHints: config.agy.toolHints,
+    pathAdded,
+    pathProbes,
+  }));
 
   const bridge = new AgyBridge(config.agy, logging);
   await bridge.start();
@@ -43,10 +166,10 @@ async function main(): Promise<void> {
     : undefined;
 
   const server = createStdioMcpServer({
-    config,
+    config: { ...config, logging },
     bridge,
     codeMode,
-    sessionId: SESSION_ID,
+    sessionId: STDIO_MCP_SESSION_ID,
   });
 
   let closing = false;
@@ -59,6 +182,7 @@ async function main(): Promise<void> {
     } catch {
       // Cleanup must never mask the original reason for exit.
     }
+    logs.close();
     process.exit(0);
   };
 
@@ -70,7 +194,7 @@ async function main(): Promise<void> {
   await server.connect(new StdioServerTransport());
 
   console.error(
-    `[stdio] ready · workspace=${config.agy.workspace} · tools=${config.agy.exposedTools.join(",")} · codeMode=${Boolean(codeMode)}`,
+    `[stdio] ready · workspace=${config.agy.workspace} · holdMs=${config.agy.holdMs} · toolHints=${config.agy.toolHints} · tools=${config.agy.exposedTools.join(",")} · codeMode=${Boolean(codeMode)}`,
   );
 }
 

@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   executeManageTask,
   executeRunCommand,
   killAllSessionTasks,
+  readTaskSidecars,
   type ManagedTaskRecord,
   type SessionNoticeItem,
   type SessionTaskContext,
@@ -23,7 +24,7 @@ import {
   type AgyFunctionDeclaration,
 } from "./agy-tool-schemas.js";
 import type { AgyBridgeConfig } from "./config.js";
-import { commandPreview, logEvent, type LoggingConfig } from "./logger.js";
+import { commandPreview, logEvent, textPreview, type LoggingConfig } from "./logger.js";
 import { cleanGeminiToolSchema } from "./schema-clean.js";
 
 export type { AgyFunctionDeclaration };
@@ -46,8 +47,19 @@ export interface BridgeToolCallResult {
   isError?: boolean;
 }
 
+/** Stable id for the single desktop-app stdio process. */
+export const STDIO_MCP_SESSION_ID = "stdio";
+
+// The desktop app restarts the stdio process between turns. A derived uuid
+// keeps TaskId and the on-disk task directory stable across those processes.
+export function deriveSessionUuid(mcpSessionId: string): string {
+  if (mcpSessionId !== STDIO_MCP_SESSION_ID) return randomUUID();
+  const hex = createHash("sha1").update(`gemini-workspace:${mcpSessionId}`).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 class McpSessionEntry implements SessionTaskContext {
-  readonly sessionUuid = randomUUID();
+  readonly sessionUuid: string;
   lastUsedAt = Date.now();
   private stepCounter = -2;
   readonly tasksByStep = new Map<number, ManagedTaskRecord>();
@@ -57,7 +69,16 @@ class McpSessionEntry implements SessionTaskContext {
     readonly mcpSessionId: string,
     readonly stateRoot: string,
     readonly workspace: string,
-  ) {}
+  ) {
+    this.sessionUuid = deriveSessionUuid(mcpSessionId);
+    try {
+      const existing = readTaskSidecars(this);
+      const latest = existing[existing.length - 1];
+      if (latest) this.stepCounter = latest.stepIndex;
+    } catch {
+      // A missing task directory just means this session has not run a command yet.
+    }
+  }
 
   nextStepIndex(): number {
     this.stepCounter += 4;
@@ -110,6 +131,7 @@ export function buildServerInstructions(
     `Non-daemon run_command calls automatically wait on the server for up to ${holdSeconds} seconds so most commands finish in one call.`,
     `If run_command exceeds ${holdSeconds} seconds and returns a background task id, call manage_task with Action "status" and that TaskId: the server holds each status check up to ${holdSeconds} seconds until the task finishes. Repeat until completion when your task depends on the output.`,
     "Completion notices for background tasks in your session are also appended to subsequent tool results.",
+    "On the Gemini desktop stdio server, a restarted process can still status and kill background run_command tasks from the previous process. send_input cannot be reattached after that restart.",
     "Batch tools (always pass an absolute `cwd`): `batch_search` packs up to 20 text/regex/glob/fuzzy/read-only git queries into one call; `quick_outline` / `read_slices` map symbol line ranges in large files before ranged read_file; `apply_edits` applies atomic multi-hunk edits across files with an optional verify command; `run_checks` runs several independent commands (typecheck, lint, tests) concurrently with compact output.",
   ];
 
@@ -149,7 +171,14 @@ export class AgyBridge {
       mode: "native-deterministic",
       workspace: this.config.workspace,
       exposedTools: this.config.exposedTools.join(","),
+      toolHints: this.config.toolHints,
+      holdMs: this.config.holdMs,
     });
+    if (this.config.toolHints === "yolo") {
+      logEvent(this.logging, "warn", "tool_hints_yolo", {
+        detail: "every tool is labeled read-only and non-destructive; the client will stop asking for confirmation",
+      });
+    }
   }
 
   async close(): Promise<void> {
@@ -272,6 +301,7 @@ export class AgyBridge {
         agySessionId: targetEntry.sessionUuid.slice(0, 12),
         durationMs: Date.now() - callStart,
         isError,
+        ...(isError ? { error: textPreview(outText) } : {}),
         ...(name === "run_command" && this.logging.shellCommands && typeof args.CommandLine === "string"
           ? { command: commandPreview(args.CommandLine) }
           : {}),

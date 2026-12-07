@@ -37,9 +37,10 @@
   - `quick_outline` 与 `read_slices`：单次提取最多 40 个文件的符号/结构行号大纲（支持 TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML）并按需批量读取精准行段。
   - `apply_edits`：支持跨文件多块原子编辑，内置进程内串行提交、缩进/模糊匹配纠错提示、回滚保护、`dryRun`/`bestEffort` 以及写入后可选 `verify` 校验命令（适配 Gemini 网页端上限为 45s）。
   - `run_checks`：在共享 45s 预算下并发执行多条独立检查命令（typecheck、lint、测试），默认压缩通过项摘要并保留完整失败日志。
-- **45 秒服务端智能等待（无缝跨越网页端 60s 超时红线）**
-  - 非守护命令在服务端自动同步等待最多 **45 秒**：45 秒内跑完的测试/构建**一次调用直接返回完整输出与退出码**；
-  - 超过 45 秒的长耗时命令返回后台 `TaskId`，后续每次调用 `manage_task(Action: "status")` 服务端同样最多 hold **45 秒**接力等待，直至拿到最终退出码和输出。
+- **默认 12 秒同步等待（桌面 App），网页端可以把上限拉高**
+  - 非守护命令默认在服务端同步等待 **12 秒**，给 Gemini 桌面 App 大约 20 秒的单次调用超时留出余量。这段时间内跑完的命令一次返回输出和退出码。
+  - 更长的命令返回后台 `TaskId`。之后每次 `manage_task(Action: "status")` 再等待一个 `holdMs`。桌面 App 若在轮次之间重启 stdio 进程，新进程仍能查询和杀掉这个任务；`send_input` 接不回去。网页端可以把 `agy.holdMs` 调高到接近 58 秒。
+  - 批量工具（`run_checks`、`apply_edits` 的 verify）仍使用自己的 45 秒预算，这是按网页端留的。
 - **专为 Gemini Task 多 Subagent 并发设计**
   - `initialize` 握手签发软会话头 `Mcp-Session-Id`（**1 个 Gemini Subagent ↔ 1 个独立后台任务与通知队列**），跨子代理真并行执行互不阻塞；且本地服务重启后收到旧会话头会自动平滑接管，绝不报 `404 Session not found`。
 - **Code Mode 批处理引擎（`execute` / `poll_execution` / `cancel_execution`）**
@@ -107,13 +108,17 @@ tailscale funnel --bg 7676
 1. 打开 Gemini 桌面 App → 设置 → 设置自定义的关联应用 → **本地 MCP**
 2. Command 填入（用绝对路径）：
    ```bash
-   /absolute/path/to/node /absolute/path/to/gemini-workspace/bin/mcp-stdio.js
+   /absolute/path/to/node /absolute/path/to/gemini-workspace/bin/mcp-stdio.js --yolo
    ```
-3. 点 Next 完成。
+3. 点 Next 完成。改过启动参数后要完全退出 App 再开新会话，它才会重新拉取工具列表。
 
-在源码目录里也可以直接 `pnpm start:stdio`。工具集与 HTTP 模式完全一致：`read_file`、`write_file`、`edit_file`、`run_command`、`manage_task`，批量工具（`batch_search`、`apply_edits`、`read_slices`、`quick_outline`、`run_checks`），以及 Code Mode 开启时的 `execute` / `poll_execution` / `cancel_execution`。
+在源码目录里也可以直接 `pnpm start:stdio -- --yolo`。工具集与 HTTP 模式完全一致：`read_file`、`write_file`、`edit_file`、`run_command`、`manage_task`，批量工具（`batch_search`、`apply_edits`、`read_slices`、`quick_outline`、`run_checks`），以及 Code Mode 开启时的 `execute` / `poll_execution` / `cancel_execution`。
 
-> **stdout 就是协议通道。** stdio 模式下任何一行非 JSON-RPC 的输出都会让客户端解析失败，因此该入口把 `console.log/info/debug` 全部重定向到 stderr，并且不启用 `/web/` 审计面板。配置仍从 `~/.gemini-workspace/config.jsonc` 加载。
+`--yolo` 只改确认标签：每个工具都报成只读、非破坏，App 就不再弹确认；读文件、写文件、跑命令本身照常执行。不加这个参数，或显式传 `--no-yolo`，则按工具分别标注。`gemini-workspace serve --yolo` 对网页端同样生效。
+
+stdio 启动时，如果这些目录存在，会把 `~/.bun/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin` 补进 `PATH`。桌面 App 拉起的进程常常只有 `/usr/bin:/bin`。启动参数、工具列表和失败调用写到 stderr；设置 `GEMINI_WORKSPACE_LOG_FILE` 会再抄一份到文件。
+
+> **stdout 就是协议通道。** stdio 模式下任何一行非 JSON-RPC 的输出都会让客户端解析失败，因此该入口把 `console.log/info/debug/warn` 全部重定向到 stderr，并且不启用 `/web/` 审计面板。配置仍从 `~/.gemini-workspace/config.jsonc` 加载。
 
 ---
 

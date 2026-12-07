@@ -19,6 +19,7 @@ import { logEvent, requestIp, requestPath } from "./logger.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
 import { discoverLocalSkills, formatSkillsForInstructions } from "./skills.js";
+import { logListedTools, withToolAnnotations } from "./tool-annotations.js";
 import { GEMINI_WORKSPACE_VERSION } from "./version.js";
 
 export interface RunningServer {
@@ -186,7 +187,12 @@ export async function createServer(
       mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
         const agyTools = await bridge.listTools();
         const extraTools = codeMode ? codeModeToolDefinitions(config.agy.holdMs) : [];
-        return { tools: [...agyTools, ...fastToolDefinitions(), ...extraTools] };
+        const tools = withToolAnnotations(
+          [...agyTools, ...fastToolDefinitions(), ...extraTools],
+          config.agy.toolHints,
+        );
+        logListedTools(config.logging, tools, config.agy.toolHints);
+        return { tools };
       });
 
       mcpServer.setRequestHandler(CallToolRequestSchema, async (callReq) => {

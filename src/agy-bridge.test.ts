@@ -116,6 +116,7 @@ test(
         maxTurnsPerSession: 80,
         sessionIdleTtlMs: 600_000,
         exposedTools: ["read_file", "write_file", "edit_file", "run_command", "manage_task"],
+        toolHints: "standard",
       },
       skills: {
         enabled: true,
@@ -458,6 +459,7 @@ test("deterministic agy 1.5.25 parity contracts: validation, read_file paginatio
       maxTurnsPerSession: 80,
       sessionIdleTtlMs: 600_000,
       exposedTools: ["read_file", "write_file", "edit_file", "run_command", "manage_task"],
+      toolHints: "standard",
     },
     {
       level: "error",

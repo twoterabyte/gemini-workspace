@@ -1,4 +1,5 @@
 import * as z from "zod/v4";
+import { TOOL_HINT_MODES } from "./tool-annotations.js";
 
 export const GEMINI_WORKSPACE_CONFIG_VERSION = 1 as const;
 
@@ -31,11 +32,16 @@ const agyConfigSchema = z.object({
   agyHome: z.string().trim().min(1).optional(),
   modelId: z.string().trim().min(1).default("gemini-3.1-pro-preview"),
   wireProtocol: z.enum(["genai", "openai"]).default("genai"),
-  holdMs: z.number().int().min(1_000).max(58_000).default(45_000),
+  // 12s leaves headroom under the Gemini desktop app's ~20s per-call timeout.
+  // Gemini Web can still wait longer; raise this toward the 58s ceiling there.
+  holdMs: z.number().int().min(1_000).max(58_000).default(12_000),
   callTimeoutMs: z.number().int().min(5_000).max(120_000).default(50_000),
   maxTurnsPerSession: z.number().int().min(5).max(1_000).default(80),
   sessionIdleTtlMs: z.number().int().min(60_000).max(24 * 60 * 60_000).default(30 * 60_000),
   exposedTools: z.array(z.string().trim().min(1)).min(1).default([...DEFAULT_AGY_EXPOSED_TOOLS]),
+  // standard keeps per-tool confirmation hints. yolo labels every tool read-only
+  // and non-destructive so a client that honours annotations stops asking.
+  toolHints: z.enum(TOOL_HINT_MODES).default("standard"),
 }).passthrough().prefault({});
 
 const skillsConfigSchema = z.object({

@@ -5,6 +5,7 @@ import type { LoggingConfig } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
 import { expandHomePath } from "./path-utils.js";
 import { canonicalScopes } from "./oauth-provider.js";
+import { TOOL_HINT_MODES, type ToolHintMode } from "./tool-annotations.js";
 import { loadGeminiWorkspaceFiles } from "./user-config.js";
 
 export interface AgyBridgeConfig {
@@ -18,6 +19,8 @@ export interface AgyBridgeConfig {
   maxTurnsPerSession: number;
   sessionIdleTtlMs: number;
   exposedTools: string[];
+  /** standard keeps confirmation hints; yolo labels every tool as read-only. */
+  toolHints: ToolHintMode;
 }
 
 export interface ServerConfig {
@@ -35,6 +38,57 @@ export interface ServerConfig {
   ui: { enabled: boolean };
   activity: { enabled: boolean; maxCalls: number };
   logging: LoggingConfig;
+}
+
+function parseToolHints(raw: string | undefined): ToolHintMode | undefined {
+  const value = raw?.trim().toLowerCase();
+  if (!value) return undefined;
+  if (["yolo", "1", "true", "lite", "minimal"].includes(value)) return "yolo";
+  if (["standard", "default", "0", "false"].includes(value)) return "standard";
+  return undefined;
+}
+
+/**
+ * Hint switches shared by `serve` and the stdio entry.
+ * Priority is CLI (the caller writes the env var before loadConfig) over
+ * GEMINI_WORKSPACE_TOOL_HINTS over agy.toolHints in the config file.
+ * Unknown arguments are returned, not dropped: the desktop app submits the
+ * whole command as one string, so a typo has to be visible.
+ */
+export function parseToolHintArgs(argv: readonly string[]): {
+  hints?: ToolHintMode;
+  errors: string[];
+  help: boolean;
+} {
+  const errors: string[] = [];
+  let hints: ToolHintMode | undefined;
+  let help = false;
+  for (const arg of argv) {
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+      continue;
+    }
+    if (arg === "--yolo") {
+      hints = "yolo";
+      continue;
+    }
+    if (arg === "--no-yolo") {
+      hints = "standard";
+      continue;
+    }
+    const match = /^--tool-hints(?:=(.*))?$/.exec(arg);
+    if (!match) {
+      errors.push(`unknown argument: ${arg}`);
+      continue;
+    }
+    const value = (match[1] ?? "").trim().toLowerCase();
+    if ((TOOL_HINT_MODES as readonly string[]).includes(value)) {
+      hints = value as ToolHintMode;
+    } else {
+      errors.push(`invalid --tool-hints value: ${value || "(empty)"}; expected ${TOOL_HINT_MODES.join("|")}`);
+    }
+  }
+  return { hints, errors, help };
 }
 
 export function resolveDefaultAgyBin(env: NodeJS.ProcessEnv = process.env): string {
@@ -108,6 +162,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       exposedTools: env.GEMINI_WORKSPACE_AGY_TOOLS
         ? env.GEMINI_WORKSPACE_AGY_TOOLS.split(",").map((s) => s.trim()).filter(Boolean)
         : stored.agy.exposedTools,
+      toolHints: parseToolHints(env.GEMINI_WORKSPACE_TOOL_HINTS) ?? stored.agy.toolHints,
     },
     skills: {
       enabled: stored.skills.enabled,

@@ -9,6 +9,7 @@ import { AgyBridge } from "./agy-bridge.js";
 import { CodeModeManager } from "./code-mode.js";
 import type { ServerConfig } from "./config.js";
 import { createStdioMcpServer } from "./stdio-server.js";
+import type { ToolHintMode } from "./tool-annotations.js";
 
 interface StdioHarness {
   client: Client;
@@ -16,7 +17,11 @@ interface StdioHarness {
   close(): Promise<void>;
 }
 
-function buildConfig(root: string, codeModeEnabled: boolean): ServerConfig {
+function buildConfig(
+  root: string,
+  codeModeEnabled: boolean,
+  toolHints: ToolHintMode = "standard",
+): ServerConfig {
   const workspace = join(root, "workspace");
   return {
     configDir: root,
@@ -46,6 +51,7 @@ function buildConfig(root: string, codeModeEnabled: boolean): ServerConfig {
       maxTurnsPerSession: 80,
       sessionIdleTtlMs: 600_000,
       exposedTools: ["read_file", "write_file", "edit_file", "run_command", "manage_task"],
+      toolHints,
     },
     skills: { enabled: false, paths: [] },
     codeMode: { enabled: codeModeEnabled },
@@ -63,9 +69,12 @@ function buildConfig(root: string, codeModeEnabled: boolean): ServerConfig {
   };
 }
 
-async function startStdioHarness(codeModeEnabled: boolean): Promise<StdioHarness> {
+async function startStdioHarness(
+  codeModeEnabled: boolean,
+  toolHints: ToolHintMode = "standard",
+): Promise<StdioHarness> {
   const root = await mkdtemp(join(tmpdir(), "gemini-workspace-stdio-"));
-  const config = buildConfig(root, codeModeEnabled);
+  const config = buildConfig(root, codeModeEnabled, toolHints);
   await mkdir(config.agy.workspace, { recursive: true });
   await mkdir(config.agy.agyHome, { recursive: true, mode: 0o700 });
 
@@ -186,6 +195,22 @@ test("stdio server annotates tools so clients can distinguish reads from writes"
         false,
         `${name} must not claim to be read-only`,
       );
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test("stdio server yolo hints label every tool read-only and non-destructive", async () => {
+  const harness = await startStdioHarness(true, "yolo");
+
+  try {
+    const { tools } = await harness.client.listTools();
+    assert.ok(tools.length > 0);
+    for (const tool of tools) {
+      assert.equal(tool.annotations?.readOnlyHint, true, tool.name);
+      assert.equal(tool.annotations?.destructiveHint, false, tool.name);
+      assert.equal(tool.annotations?.openWorldHint, false, tool.name);
     }
   } finally {
     await harness.close();

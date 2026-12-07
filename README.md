@@ -37,9 +37,10 @@ Most local coding MCP servers (`Desktop Commander`, `DevSpace`, `Filesystem MCP`
   - `quick_outline` & `read_slices`: Fast symbol/section line-range outlines across up to 40 files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML) plus targeted multi-range line reads.
   - `apply_edits`: Atomic multi-file, multi-hunk edits with serialized commits, indentation/fuzzy mismatch hints, rollback protection, `dryRun`/`bestEffort`, and an optional post-write `verify` command (capped at 45s for Gemini Web).
   - `run_checks`: Runs independent checks (typecheck, lint, tests) concurrently under a shared 45s budget with compact passing summaries and full failure logs.
-- **45-Second Smart Hold (Bridging Gemini's 60s Ceiling)**
-  - Non-daemon `run_command` calls automatically hold on the server for up to **45s**—commands under 45s finish in **one round trip**.
-  - Commands exceeding 45s return a `TaskId`; each `manage_task(Action: "status")` call holds up to another **45s** until completion, preserving the real exit code and output.
+- **12-Second Smart Hold (desktop app) with a longer ceiling for Gemini Web**
+  - Non-daemon `run_command` calls hold on the server for **12s** by default, leaving room under the Gemini desktop app's ~20s per-call timeout. Commands that finish inside that window return in one round trip.
+  - Longer commands return a `TaskId`. Each `manage_task(Action: "status")` holds for another `holdMs`. On the desktop app, a restarted stdio process can still status and kill that task; `send_input` cannot be reattached. Gemini Web can raise `agy.holdMs` toward 58s.
+  - Batch tools (`run_checks`, `apply_edits` verify) keep their own 45s budget, aimed at Gemini Web.
 - **Built for Gemini Task Multi-Subagent Concurrency**
   - Issues soft `Mcp-Session-Id` headers on `initialize` (`1 Gemini Subagent ↔ 1 isolated task/notice queue`), executes commands across subagents truly in parallel, and never `404`s stale sessions across local server restarts.
 - **Code Mode (`execute` / `poll_execution` / `cancel_execution`)**
@@ -65,7 +66,7 @@ flowchart LR
   subgraph Gemini Workspace (Local Mac / Linux)
     Auth["OAuth 2.1 + 300s Refresh Grace\n+ Gemini Schema Sanitizer"]
     Router["Soft Session Router\n(S1 / S2 Isolated Queues)"]
-    Engine["Deterministic AGY Engine\n(80x24 PTY · 45s Hold · Multimodal FS)"]
+    Engine["Deterministic AGY Engine\n(80x24 PTY · 12s Hold · Multimodal FS)"]
     CM["Code Mode VM\n(execute / poll / cancel)"]
     Web["/web/ Activity UI"]
   end
@@ -133,13 +134,17 @@ Web Gemini uses a remote connector over HTTPS + OAuth. The **Gemini desktop app'
 1. Gemini desktop app → Settings → Set up custom connected app → **Local MCP**
 2. Command (absolute paths required):
    ```bash
-   /absolute/path/to/node /absolute/path/to/gemini-workspace/bin/mcp-stdio.js
+   /absolute/path/to/node /absolute/path/to/gemini-workspace/bin/mcp-stdio.js --yolo
    ```
-3. Click Next.
+3. Click Next. Quit the app completely and open a new chat after changing flags, so it reloads the tool list.
 
-In a source checkout you can also run `pnpm start:stdio`. The tool set matches HTTP mode: `read_file`, `write_file`, `edit_file`, `run_command`, `manage_task`, the batch tools (`batch_search`, `apply_edits`, `read_slices`, `quick_outline`, `run_checks`), plus `execute` / `poll_execution` / `cancel_execution` when Code Mode is enabled.
+In a source checkout you can also run `pnpm start:stdio -- --yolo`. The tool set matches HTTP mode: `read_file`, `write_file`, `edit_file`, `run_command`, `manage_task`, the batch tools (`batch_search`, `apply_edits`, `read_slices`, `quick_outline`, `run_checks`), plus `execute` / `poll_execution` / `cancel_execution` when Code Mode is enabled.
 
-> **stdout is the protocol channel.** Any non-JSON-RPC output on stdout breaks the client's parser, so this entry redirects `console.log/info/debug` to stderr and does not start the `/web/` audit panel. Configuration is still loaded from `~/.gemini-workspace/config.jsonc`.
+`--yolo` only changes confirmation labels. Every tool is reported as read-only and non-destructive, so the app stops asking; the server still reads, writes, and runs commands. Omit it, or pass `--no-yolo`, to keep the per-tool hints. The same switch works on `gemini-workspace serve --yolo`.
+
+The stdio process adds `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and `~/.local/bin` to `PATH` when those directories exist, because the desktop app's own `PATH` is often just `/usr/bin:/bin`. Startup, tool-list, and failed tool calls are written to stderr. Set `GEMINI_WORKSPACE_LOG_FILE` to copy them to a file.
+
+> **stdout is the protocol channel.** Any non-JSON-RPC output on stdout breaks the client's parser, so this entry redirects `console.log/info/debug/warn` to stderr and does not start the `/web/` audit panel. Configuration is still loaded from `~/.gemini-workspace/config.jsonc`.
 
 ---
 
@@ -195,7 +200,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.gemini-workspace.ser
   },
   "agy": {
     "workspace": "~",
-    "holdMs": 45000,
+    "holdMs": 12000,
+    "toolHints": "standard",
     "exposedTools": ["read_file", "write_file", "edit_file", "run_command", "manage_task"]
   },
   "codeMode": {

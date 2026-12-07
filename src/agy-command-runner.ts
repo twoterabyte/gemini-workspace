@@ -1,5 +1,14 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -464,6 +473,9 @@ export async function executeRunCommand(
           const parsedPid = Number(line.slice(4));
           if (Number.isInteger(parsedPid) && parsedPid > 0) {
             record.shellPid = parsedPid;
+            // The control fd delivers the shell pid after the first sidecar write.
+            // Rewrite it or a restarted process will treat the task as already dead.
+            persistTaskSidecar(record);
           }
         } else if (line.startsWith("SIG:")) {
           const sigNum = Number(line.slice(4));
@@ -495,6 +507,7 @@ export async function executeRunCommand(
       } else if (signal) {
         record.exitCode = 128 + (osConstants.signals[signal] ?? 0);
       }
+      persistTaskSidecar(record);
 
       if (record.backgrounded && !record.isDaemon) {
         const tsUtc = formatAgyUtcTimestamp();
@@ -547,6 +560,7 @@ export async function executeRunCommand(
   // Transition to background task
   record.backgrounded = true;
   ctx.tasksByStep.set(stepIndex, record);
+  persistTaskSidecar(record);
 
   const notificationSeconds =
     typeof args.NotificationTimeoutSeconds === "number" && Number.isFinite(args.NotificationTimeoutSeconds)
@@ -635,6 +649,94 @@ function parseTaskIdForSession(
   };
 }
 
+// Sidecar metadata lets a new stdio process answer "what happened to the
+// previous turn's background command". The desktop app restarts this process
+// between turns, which drops the in-memory task map.
+export interface TaskSidecar {
+  taskId: string;
+  stepIndex: number;
+  commandLine: string;
+  toolSummary: string;
+  isDaemon: boolean;
+  startTimeIsoUtc: string;
+  status: TaskStatusEnum;
+  exitCode: number;
+  shellPid?: number;
+  logPath: string;
+  logUri: string;
+}
+
+function sidecarPathOf(logPath: string): string {
+  return logPath.endsWith(".log") ? `${logPath.slice(0, -4)}.json` : `${logPath}.json`;
+}
+
+function persistTaskSidecar(record: ManagedTaskRecord): void {
+  writeTaskSidecar({
+    taskId: record.taskId,
+    stepIndex: record.stepIndex,
+    commandLine: record.commandLine,
+    toolSummary: record.toolSummary,
+    isDaemon: record.isDaemon,
+    startTimeIsoUtc: record.startTimeIsoUtc,
+    status: record.status,
+    exitCode: record.exitCode,
+    ...(record.shellPid ? { shellPid: record.shellPid } : {}),
+    logPath: record.logPath,
+    logUri: record.logUri,
+  });
+}
+
+function writeTaskSidecar(payload: TaskSidecar): void {
+  const target = sidecarPathOf(payload.logPath);
+  try {
+    const tmp = `${target}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(payload));
+    renameSync(tmp, target);
+  } catch {
+    // A failed sidecar only loses cross-process lookup. The live task continues.
+  }
+}
+
+function tasksDirOf(ctx: SessionTaskContext): string {
+  return join(ctx.stateRoot, "brain", ctx.sessionUuid, ".system_generated", "tasks");
+}
+
+export function readTaskSidecars(ctx: SessionTaskContext): TaskSidecar[] {
+  const dir = tasksDirOf(ctx);
+  if (!existsSync(dir)) return [];
+  const out: TaskSidecar[] = [];
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      out.push(JSON.parse(readFileSync(join(dir, name), "utf8")) as TaskSidecar);
+    } catch {
+      // Ignore a torn or unreadable sidecar.
+    }
+  }
+  return out.sort((a, b) => a.stepIndex - b.stepIndex);
+}
+
+function isPidAlive(pid: number | undefined): boolean {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readLogTailText(logPath: string, maxChars = TAIL_PREVIEW_BYTES * 2): string {
+  try {
+    const size = statSync(logPath).size;
+    const buf = readFileSync(logPath);
+    const start = Math.max(0, size - maxChars * 4);
+    return stripAnsiAndDecode(buf.subarray(start)).slice(-maxChars);
+  } catch {
+    return "";
+  }
+}
+
 function waitOnTaskRecord(record: ManagedTaskRecord, timeoutMs: number): Promise<void> {
   if (record.status !== "RUNNING") return Promise.resolve();
   return new Promise((resolveWait) => {
@@ -658,27 +760,42 @@ export async function executeManageTask(
 ): Promise<{ text: string; suppressNoticeTaskId?: string }> {
   const action = String(args.Action ?? "");
 
+  const orphanSidecars = readTaskSidecars(ctx).filter((sidecar) => !ctx.tasksByStep.has(sidecar.stepIndex));
+
   if (action === "list") {
     const running = [...ctx.tasksByStep.values()]
       .filter((t) => t.status === "RUNNING")
       .sort((a, b) => a.stepIndex - b.stepIndex);
-    if (running.length === 0) {
+    const ghostRunning = orphanSidecars.filter((sidecar) => isPidAlive(sidecar.shellPid));
+    if (running.length === 0 && ghostRunning.length === 0) {
       return {
         text: "No background tasks are currently running.",
       };
     }
-    const items = running.map((t) => ({
-      taskId: t.taskId,
-      toolName: "run_command",
-      toolSummary: t.toolSummary,
-      description: t.commandLine,
-      startTime: t.startTimeIsoUtc,
-      logUri: t.logUri,
-      ...(t.isDaemon ? { isDaemon: true } : {}),
-    }));
+    const items = [
+      ...running.map((t) => ({
+        taskId: t.taskId,
+        toolName: "run_command",
+        toolSummary: t.toolSummary,
+        description: t.commandLine,
+        startTime: t.startTimeIsoUtc,
+        logUri: t.logUri,
+        ...(t.isDaemon ? { isDaemon: true } : {}),
+      })),
+      ...ghostRunning.map((sidecar) => ({
+        taskId: sidecar.taskId,
+        toolName: "run_command",
+        toolSummary: sidecar.toolSummary,
+        description: sidecar.commandLine,
+        startTime: sidecar.startTimeIsoUtc,
+        logUri: sidecar.logUri,
+        ...(sidecar.isDaemon ? { isDaemon: true } : {}),
+        restoredFromDisk: true,
+      })),
+    ];
     return {
       text:
-        `You have ${running.length} background task(s) currently running:\n` +
+        `You have ${items.length} background task(s) currently running:\n` +
         JSON.stringify(items),
     };
   }
@@ -690,6 +807,24 @@ export async function executeManageTask(
 
   if (action === "status") {
     if (!record) {
+      const ghost = orphanSidecars.find((sidecar) => sidecar.stepIndex === stepIndex);
+      if (ghost) {
+        const alive = isPidAlive(ghost.shellPid);
+        const tail = readLogTailText(ghost.logPath);
+        let out =
+          `Task: ${ghost.taskId}\n` +
+          `Status: ${alive ? "RUNNING" : "EXITED (process no longer alive)"}\n` +
+          `Log: ${ghost.logUri}\n`;
+        if (tail.length > 0) out += `Log output:\n${tail}\n`;
+        if (alive) {
+          out += "\n[stdio server was restarted; task restored from disk. send_input is unavailable, kill still works.]";
+        } else if (ghost.status === "RUNNING") {
+          out += "\n[stdio server was restarted; the process is no longer alive.]";
+        } else {
+          out += `\n[stdio server was restarted; exit code: ${ghost.exitCode}]`;
+        }
+        return { text: out, suppressNoticeTaskId: ghost.taskId };
+      }
       if (stepIndex < 0 || stepIndex > totalSteps) {
         throw new AgyToolExecutionError(
           `task "${resolvedId}" refers to a non-existent step index ${stepIndex} (total steps: ${totalSteps})`,
@@ -740,6 +875,12 @@ export async function executeManageTask(
       throw new AgyToolExecutionError('Input is required for the "send_input" action');
     }
     if (!record) {
+      const ghost = orphanSidecars.find((sidecar) => sidecar.stepIndex === stepIndex);
+      if (ghost) {
+        throw new AgyToolExecutionError(
+          `cannot send_input task "${ghost.taskId}": process was detached when the stdio server restarted; stdin is not available`,
+        );
+      }
       throw new AgyToolExecutionError(
         `task "${resolvedId}" refers to a non-existent step index ${stepIndex} (total steps: ${totalSteps})`,
       );
@@ -760,6 +901,27 @@ export async function executeManageTask(
 
   if (action === "kill") {
     if (!record) {
+      const ghost = orphanSidecars.find((sidecar) => sidecar.stepIndex === stepIndex);
+      if (ghost && isPidAlive(ghost.shellPid)) {
+        const pid = ghost.shellPid!;
+        let killed = false;
+        for (const target of [-pid, pid]) {
+          try {
+            process.kill(target, "SIGKILL");
+            killed = true;
+          } catch {
+            // Try the process group first, then the single pid.
+          }
+        }
+        if (!killed) {
+          throw new AgyToolExecutionError(`cannot kill task "${ghost.taskId}": failed to signal pid ${pid}`);
+        }
+        writeTaskSidecar({ ...ghost, status: "CANCELED", exitCode: 137 });
+        return {
+          text: `Task "${ghost.taskId}" cancelled (restored from disk).`,
+          suppressNoticeTaskId: ghost.taskId,
+        };
+      }
       throw new AgyToolExecutionError(
         `task "${resolvedId}" refers to a non-existent step index ${stepIndex} (total steps: ${totalSteps})`,
       );
@@ -773,6 +935,7 @@ export async function executeManageTask(
     killProcessTreeHard(record.shellPid, record.proc);
     await waitOnTaskRecord(record, 1_500);
     record.status = "CANCELED";
+    persistTaskSidecar(record);
     return {
       text: `Task "${record.taskId}" cancelled.`,
       suppressNoticeTaskId: record.taskId,
